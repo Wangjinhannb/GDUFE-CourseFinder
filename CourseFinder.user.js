@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         广财选课定位助手（非官方）
 // @namespace    local.gdufe.finder
-// @version      1.2.0
-// @description  自动翻页查找课程，定时刷新一次并重新定位教学班。手动选课。
+// @version      1.3.0
+// @description  课程目录、跨页直达、定时重新进入选课并定位。手动选课。
 // @match        *://jwxt.gdufe.edu.cn/jsxsd*
 // @match        *://jwxt.gdufe.edu.cn/
 // @match        https://sec.gdufe.edu.cn/webvpn/*/jsxsd/*
@@ -78,6 +78,18 @@
       #go,#cancel{width:100%;margin-top:10px}#go{background:var(--rust);color:var(--paper);padding:9px}#go:hover{background:#90370b}
       small{display:block;color:var(--muted);font-size:12px;margin-top:8px;text-align:center}
       @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+      #library{margin:10px 0;border-top:1px solid var(--line);padding-top:6px}
+      #library b{font-size:13px}#count{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+      #library .row{gap:4px}#index,#clear{font-size:12px;color:var(--rust);padding:3px 5px}#index:hover,#clear:hover{background:var(--soft)}
+      #courses{max-height:clamp(135px,31vh,340px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+      #courses p{font-size:12px;color:var(--muted);margin:7px 0}
+      #courses .course{width:100%;display:grid;grid-template-columns:minmax(0,1fr) 45px;text-align:left;gap:3px 6px;padding:8px;border-radius:8px;font-weight:450}
+      .course:hover{background:var(--soft)}.course[aria-current=true]{background:#fed3af;box-shadow:inset 3px 0 var(--rust)}
+      .course b,.course span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+      .course span,.course i,.course em{font:12px/1.45 system-ui;color:var(--muted)}
+      .course em,.course i{text-align:right;font-variant-numeric:tabular-nums}.course i{color:#8d3c11}
+      #half{font-size:12px;min-height:26px;padding:2px 4px;color:var(--rust)}
+      #timer[open] + #library #courses{max-height:24vh}
     </style>
     <section class="small">
       <header>
@@ -96,6 +108,7 @@
         </div>
         <div class="result">
           <div id="result" hidden></div>
+          <button id="retryRound" class="solid" hidden>重新检查轮次</button>
           <div id="msg" role="status">用空格或逗号分隔条件，如「操作系统，双周」。</div>
           <progress id="progress" aria-label="翻页进度" hidden></progress>
           <div class="row">
@@ -106,10 +119,24 @@
         <details id="timer">
           <summary class="row"><span class="label">${icon('clock')}定时刷新</span><span style="margin-left:auto;color:var(--muted);font-size:12px">北京 <span id="now"></span></span><span class="label chev">${icon('down')}</span></summary>
           <input aria-label="刷新时间（北京时间）" type="datetime-local" step="1" id="at">
+          <div class="row"><span style="font-size:12px;color:var(--muted)">到点操作</span><button id="half">设为下一次 :30</button></div>
+          <select id="method" aria-label="到点操作" hidden>
+            <option value="enter">重新进入有效轮次（推荐）</option>
+            <option value="full">整页刷新并恢复课程类别</option>
+            <option value="round">刷新轮次页并进入有效轮次</option>
+          </select>
           <select id="scope" aria-label="刷新范围"></select>
           <button id="go">启动定时</button><button id="cancel" class="cancel" hidden>取消定时</button>
-          <small>按北京时间刷新一次，定位后请手动选课。</small>
+          <small>按北京时间执行一次。建议提前定位，手动选课。</small>
         </details>
+        <div id="library">
+          <div class="row"><b>课程目录</b><span id="count">等待列表</span>
+            <button id="clear">清空筛选</button><button id="index">载入全部</button>
+          </div>
+          <div id="courses"><p>进入具体课程类别后载入目录。</p></div>
+          <small>目录余量为载入时的快照，点击课程核对原表。</small>
+        </div>
+
       </main>
     </section>`;
   // Keep panel interactions separate from delegated handlers on the host page.
@@ -145,6 +172,362 @@
   let run = 0,
     pendingScan = false;
   const mark = 'data-gdufe-finder-match';
+  // In-memory directory, scoped to one course list. No personal timetable or action URLs.
+  let directory = null,
+    highlighted = '',
+    building = false,
+    lastRender = '';
+  function adapter(table, op, page) {
+    let result = null;
+    const receive = (e) => {
+      try {
+        result = JSON.parse(e.detail);
+      } catch {}
+    };
+    table.addEventListener('gdufe:result', receive, { once: true });
+    try {
+      table.dispatchEvent(
+        new CustomEvent('gdufe:table', { bubbles: true, detail: JSON.stringify({ op, page }) })
+      );
+    } finally {
+      table.removeEventListener('gdufe:result', receive);
+    }
+    return result;
+  }
+  const fields = (row) =>
+    Array.from(row.cells)
+      .slice(0, 9)
+      .map((c) => c.textContent.trim());
+  const keyOf = (values) => values.slice(0, 7).map(norm).join('|');
+  const entries = () =>
+    directory
+      ? [...directory.pages.keys()].sort((a, b) => a - b).flatMap((page) => directory.pages.get(page))
+      : [];
+  function catalog(p, readAll = false) {
+    if (!p) return;
+    if (
+      !directory ||
+      directory.doc !== p.doc ||
+      directory.table !== p.table ||
+      directory.n !== p.n ||
+      directory.total !== p.total
+    ) {
+      directory = { doc: p.doc, table: p.table, n: p.n, total: p.total, pages: new Map(), full: false };
+      lastRender = '';
+      highlighted = '';
+      readAll = true;
+    }
+    const rows = Array.from(p.table.querySelectorAll('tbody tr')).filter((r) => r.cells.length >= 10);
+    if (rows.length !== p.b - p.a + 1) return;
+    const make = (v, page, i) => ({ v, page, i, key: keyOf(v) });
+    if (readAll && !directory.full) {
+      const all = adapter(p.table, 'read');
+      if (
+        all &&
+        Array.isArray(all.rows) &&
+        all.rows.length === p.n &&
+        Number.isSafeInteger(all.size) &&
+        all.size > 0 &&
+        Math.ceil(p.n / all.size) === p.total &&
+        all.rows.every(
+          (v) => Array.isArray(v) && v.length === 9 && v.every((x) => typeof x === 'string')
+        ) &&
+        rows.every((r, i) => keyOf(fields(r)) === keyOf(all.rows[p.a - 1 + i]))
+      ) {
+        for (let i = 0; i < p.total; i++) {
+          const pg = i + 1;
+          directory.pages.set(
+            pg,
+            all.rows.slice(i * all.size, pg * all.size).map((v, j) => make(v, pg, j))
+          );
+        }
+        directory.full = true;
+      }
+    }
+    const pageRows = rows.map((r, i) => make(fields(r), p.page, i));
+    const prior = directory.pages.get(p.page);
+    if (prior && prior.some((r, i) => r.key !== pageRows[i]?.key)) {
+      directory.pages.clear();
+      directory.full = false;
+    }
+    directory.pages.set(p.page, pageRows);
+    directory.current = p.page;
+    renderDirectory();
+  }
+  function renderDirectory() {
+    const data = entries(),
+      keys = words();
+    const matched = keys.length ? data.filter((r) => keys.every((k) => r.key.includes(k))) : data;
+    $('count').textContent = directory
+      ? (keys.length ? '匹配 ' + matched.length + ' · ' : '') + data.length + ' / ' + directory.n + ' 班'
+      : '等待列表';
+    $('index').textContent = data.length && data.length === directory?.n ? '重建目录' : '载入全部';
+    const id = [
+      highlighted,
+      keys.join(' '),
+      ...matched.map((e) => e.page + ':' + e.i + '/' + e.key + '/' + e.v[8]),
+    ].join('\n');
+    if (id === lastRender) return;
+    lastRender = id;
+    const container = $('courses'),
+      saved = container.scrollTop,
+      fragment = document.createDocumentFragment();
+    for (const item of matched) {
+      const { v, page, key } = item;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'course';
+      button.dataset.page = String(page);
+      const on = highlighted === key;
+      if (on) button.setAttribute('aria-current', 'true');
+      const time = v[5].replace(/\s+/g, ' ');
+      const slots = [...new Set(time.match(/星期[一二三四五六日天]\s*[^节]{1,12}节/g) || [])]
+        .join(' / ')
+        .replaceAll('星期', '周');
+      button.title = [v[0], v[1], v[3], v[4], time, v[6], '第 ' + page + ' 页'].join(' · ');
+      const label = (tag, text) => {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        button.append(el);
+      };
+      label('b', v[1] + ' · ' + v[3]);
+      label('em', 'P' + page);
+      label('span', v[4] + ' · ' + (slots || time));
+      label('i', /^\d+$/.test(v[8]) ? '余 ' + v[8] : '查看');
+      button.onclick = () => jumpTo(item);
+      fragment.append(button);
+    }
+    if (!matched.length) {
+      const info = document.createElement('p');
+      info.textContent = !data.length
+        ? '进入具体课程类别后载入目录。'
+        : data.length === directory.n
+          ? '没有匹配项，试试缩短关键词。'
+          : '已载入的页没有匹配项，点「查找课程」可继续。';
+      fragment.append(info);
+    }
+    container.replaceChildren(fragment);
+    container.scrollTop = saved;
+  }
+  function refreshDirectory() {
+    if (plan || pendingScan || root.querySelector('main').hidden) return;
+    const all = frames();
+    const chosen =
+      all.find((x) => x.frame?.name === 'mainFrame') || all.find((x) => x.doc.getElementById('dataView'));
+    if (directory && directory.doc !== chosen?.doc) {
+      directory = null;
+      highlighted = '';
+      renderDirectory();
+    }
+    if (!chosen || isNotice(chosen.doc)) return;
+    const p = pagination(chosen.doc);
+    if (!p) return;
+    const busy = chosen.doc.getElementById('dataView_processing');
+    if (busy && visible(busy)) return;
+    if (
+      directory?.doc === p.doc &&
+      directory?.current === p.page &&
+      directory.table === p.table &&
+      directory.first === p.table.querySelector('tbody tr') &&
+      directory.n === p.n
+    )
+      return;
+    catalog(p, true);
+    if (directory) directory.first = p.table.querySelector('tbody tr');
+  }
+  function jumpTo(item) {
+    if (plan || !directory) return;
+    if (!frames().some((s) => s.doc === directory.doc)) return status('课程类别已更换，请重新载入目录。');
+    if (pendingScan && !building) return;
+    if (building) {
+      stopSearch();
+      const active = directory.doc.getElementById('dataView_processing');
+      if (active && visible(active)) {
+        status('等待当前页完成后直达目标…');
+        const started = Date.now(),
+          generation = run;
+        const wait = () => {
+          if (generation !== run || plan || pendingScan) return;
+          if (!visible(active)) return jumpTo(item);
+          if (Date.now() - started > 15000) return status('当前页响应超时，请重试。');
+          setTimeout(wait, 50);
+        };
+        wait();
+        return;
+      }
+    }
+    $('auto').checked = true;
+    if (!words().length || !words().every((k) => item.key.includes(k)))
+      $('q').value = item.v[0] + ' ' + item.v[3];
+    highlighted = item.key;
+    locate(null, null, { page: item.page, key: item.key, slot: item.i, direct: true });
+  }
+  $('index').onclick = () => {
+    if (plan || pendingScan) return;
+    const list = frames();
+    const chosen =
+      list.find((x) => x.frame?.name === 'mainFrame') || list.find((x) => x.doc.getElementById('dataView'));
+    const p = chosen && pagination(chosen.doc);
+    if (!p) return status('请先进入带分页的课程列表。');
+    directory = null;
+    catalog(p, true);
+    if (!directory?.pages.size) return status('请等待课程表载入完成，或检查课程列表格式。');
+    if (directory?.pages.size === p.total) return status('已读取全部 ' + p.n + ' 个教学班。');
+    locate(null, null, { build: true, page: p.page });
+  };
+  $('clear').onclick = () => {
+    if (plan || pendingScan) return;
+    $('q').value = '';
+    renderDirectory();
+    $('q').focus();
+  };
+  setInterval(refreshDirectory, 650);
+  // Re-enter through a fresh, visible "进入选课" link. Never reuse an old round identifier.
+  const atHome = () => /\/jsxsd\/xsxk\/xsxk_index\/?$/.test(location.pathname);
+  const atRounds = () => /\/jsxsd\/xsxk\/xklc_list\/?$/.test(location.pathname);
+  const isPortal = () => atHome() || atRounds();
+  const navigationKey = 'gdufe-finder-return-13';
+  const allowedCategories = new Set([
+    'comeInBxxk',
+    'comeInXxxk',
+    'comeInGgxxkxk',
+    'comeInKnjxk',
+    'comeInBxqjhxk',
+  ]);
+  function portalLink(raw, name) {
+    try {
+      const url = new URL(raw, location.href);
+      if (url.origin !== location.origin || url.username || url.password) return null;
+      const path = url.pathname.replace(/\/$/, '');
+      if (!path.endsWith('/jsxsd/xsxk/' + name)) return null;
+      if (path.split('/jsxsd/')[0] !== location.pathname.split('/jsxsd/')[0]) return null;
+      return url.href;
+    } catch {
+      return null;
+    }
+  }
+  function roundsURL() {
+    if (atRounds()) return location.href;
+    if (!atHome()) return null;
+    try {
+      const from = portalLink(window.opener?.location.href, 'xklc_list');
+      if (from) return from;
+    } catch {}
+    return portalLink(document.referrer, 'xklc_list');
+  }
+  function categoryOf(doc) {
+    try {
+      const name = doc.location.pathname.split('/').filter(Boolean).pop();
+      if (allowedCategories.has(name)) return name;
+    } catch {}
+    return '';
+  }
+  function prepareModes() {
+    const active = atHome() && !!roundsURL();
+    $('method').hidden = !isPortal();
+    $('method').options[0].disabled = !active;
+    $('method').value = atRounds() ? 'round' : active ? 'enter' : 'full';
+    $('method').options[2].hidden = !atRounds();
+    $('method').options[1].hidden = atRounds();
+    $('method').options[0].hidden = atRounds();
+    if (isPortal()) $('scope').hidden = true;
+    if (atRounds()) {
+      $('library').hidden = true;
+      $('q').closest('label').hidden = true;
+      $('auto').closest('.row').hidden = true;
+    }
+  }
+  function keepReturn(data) {
+    sessionStorage.setItem(navigationKey, JSON.stringify(data));
+  }
+  function travel(stage, data, url) {
+    if (stage === 'rounds' && !portalLink(url, 'xklc_list'))
+      return status('未能确认轮次页，请手动重新进入。');
+    keepReturn({ ...data, stage });
+    if (url === location.href) location.reload();
+    else location.assign(url);
+  }
+  function restoreNavigation(data) {
+    open(true);
+    $('q').value = data.q || '';
+    $('at').value = data.at || '';
+    $('auto').checked = true;
+    if (data.stage === 'rounds' && atRounds()) {
+      const now = Date.now();
+      const options = [];
+      for (const link of document.querySelectorAll('table#tbKxkc a')) {
+        if (!visible(link) || link.textContent.trim() !== '进入选课') continue;
+        const href = portalLink(link.href, 'xsxk_index');
+        const cells = link.closest('tr')?.cells;
+        if (!href || !cells || cells.length < 4) continue;
+        const parse = (t) => {
+          const m = t.trim().match(/^(\d{4}-\d\d-\d\d)\s+(\d\d:\d\d(?::\d\d)?)$/);
+          return m ? Date.parse(m[1] + 'T' + m[2] + '+08:00') : NaN;
+        };
+        if (parse(cells[2].textContent) <= now && now < parse(cells[3].textContent)) options.push(href);
+      }
+      if (options.length !== 1) {
+        if (!options.length) {
+          $('retryRound').hidden = false;
+          $('retryRound').onclick = () => {
+            if (plan || pendingScan) return;
+            try {
+              travel('rounds', { ...data, expires: Date.now() + 120000 }, location.href);
+            } catch {
+              status('无法保存定位状态，请手动刷新轮次页。');
+            }
+          };
+        }
+        return status(
+          options.length
+            ? '有多个有效轮次，请手动选择入口。'
+            : '没有当前有效入口。请核对时间，开放后可点「重新检查轮次」。'
+        );
+      }
+      status('已核对开放时间，正在重新进入选课…');
+      travel('home', data, options[0]);
+      return;
+    }
+    if (data.stage !== 'home' || !atHome()) return status('入口已变更，请手动检查轮次。');
+    if (!data.category) return status('已重新进入，请选择课程类别。');
+    if (!allowedCategories.has(data.category)) return status('未识别课程类别，请手动选择。');
+    const menu = Array.from(document.querySelectorAll('a[target="mainFrame"]')).filter(
+      (a) => visible(a) && portalLink(a.href, data.category)
+    );
+    const frame = document.querySelector('iframe[name="mainFrame"],frame[name="mainFrame"]');
+    if (menu.length !== 1 || !frame) return status('未找到原课程类别，请手动选择。');
+    const previous = frame.contentDocument;
+    if (categoryOf(previous) !== data.category) menu[0].click();
+    if (!data.q) return status('已打开目标类别，请手动核对。');
+    locate(frame, categoryOf(previous) === data.category ? null : previous, {
+      ...data.hint,
+      category: data.category,
+    });
+  }
+  function resumeNavigation() {
+    let saved;
+    try {
+      saved = JSON.parse(sessionStorage.getItem(navigationKey));
+      sessionStorage.removeItem(navigationKey);
+    } catch {
+      return false;
+    }
+    if (
+      !saved ||
+      !isPortal() ||
+      saved.expires <= Date.now() ||
+      !Number.isFinite(saved.expires) ||
+      typeof saved.q !== 'string' ||
+      saved.q.length > 120
+    )
+      return false;
+    try {
+      restoreNavigation(saved);
+    } catch {
+      status('恢复定位失败，请手动检查轮次和类别。');
+    }
+    return true;
+  }
   function isNotice(doc) {
     return /\/xsxk\/xsxk_tzsm\/?$/.test(doc.location.pathname);
   }
@@ -221,11 +604,7 @@
   function identity(row) {
     const cells = Array.from(row?.cells || []);
     // Keep identifying fields, excluding capacity, availability, notes and conflicts.
-    if (cells.length >= 10 && row.closest('#dataView'))
-      return cells
-        .slice(0, 7)
-        .map((c) => norm(c.innerText ?? c.textContent))
-        .join('|');
+    if (cells.length >= 10 && row.closest('#dataView')) return keyOf(fields(row));
     return '';
   }
   function search(list) {
@@ -269,6 +648,13 @@
     const target = hits[current],
       p = pagination(target.ownerDocument);
     target.setAttribute(mark, 'active');
+    highlighted = identity(target);
+    if (p) catalog(p);
+    renderDirectory();
+    const card = $('courses').querySelector('[aria-current=true]');
+    if (card)
+      $('courses').scrollTop +=
+        card.getBoundingClientRect().top - $('courses').getBoundingClientRect().top - 25;
     target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
     $('next').hidden = hits.length < 2;
     $('more').hidden = !p || p.total < 2 || !$('auto').checked;
@@ -293,7 +679,12 @@
     const bar = doc?.getElementById('dataView_paginate');
     const info = doc?.getElementById('dataView_info');
     const table = doc?.getElementById('dataView');
-    if (!bar || !info || !table || !visible(bar)) return null;
+    if (!table || !info) return null;
+    if (!bar || !visible(bar) || !bar.querySelector('a.paginate_active')) {
+      const n = table.querySelectorAll('tbody tr').length;
+      const total = Number(info.textContent.replace(/[,，]/g, '').match(/共\s*(\d+)/)?.[1]);
+      return n > 0 && n === total ? { doc, table, bar, page: 1, total: 1, a: 1, b: n, n } : null;
+    }
     const active = Array.from(bar.querySelectorAll('a.paginate_active')).find((el) =>
       /^\d+$/.test(el.textContent.trim())
     );
@@ -337,6 +728,7 @@
     clearTimeout(scanning);
     run++;
     pendingScan = false;
+    building = false;
     $('progress').hidden = true;
     $('stop').hidden = true;
     $('find').hidden = false;
@@ -348,8 +740,9 @@
     const token = run,
       outerUrl = location.href,
       initial = Date.now(),
-      afterRefresh = !!previous || !!hint;
-    const auto = $('auto').checked,
+      afterRefresh = !!previous || !!(hint && !hint.direct && !hint.build);
+    building = !!hint?.build;
+    const auto = building || $('auto').checked,
       seen = new Set();
     let context = null,
       waiting = null,
@@ -369,7 +762,7 @@
       stopSearch();
       status(text);
     };
-    const later = (delay = 150) => {
+    const later = (delay = 45) => {
       scanning = setTimeout(scan, delay);
     };
     const found = (rows, index = 0) => {
@@ -399,6 +792,10 @@
         const chosen = frame
           ? list.find((f) => f.frame === frame && f.doc !== previous)
           : main || list.find((f) => f.doc.getElementById('dataView')) || list[0];
+        if (hint?.category && (!chosen || categoryOf(chosen.doc) !== hint.category)) {
+          if (now - initial < 15000) return later(60);
+          return finish('未能恢复课程类别，请手动选择。');
+        }
         if (chosen && isNotice(chosen.doc)) return finish('当前为选课说明，请打开课程类别后再查找。');
         const group = chosen ? (frame || main ? [chosen] : list) : [];
         if (chosen?.doc.querySelector('input[type=password]')) return finish('请登录后再查找。');
@@ -420,7 +817,7 @@
             return;
           }
           const loading = chosen?.doc.getElementById('dataView_processing');
-          if ((afterRefresh || (loading && visible(loading))) && now - initial < 60000) return later(200);
+          if ((afterRefresh || (loading && visible(loading))) && now - initial < 60000) return later(80);
           return finish(
             auto ? '未找到目标或未识别分页。请确认课程类别和列表已加载。' : '当前页未找到目标。'
           );
@@ -439,14 +836,29 @@
       if (waiting) {
         if (p.page === waiting.from) return later();
         if (p.page !== waiting.to) return finish('检测到手动翻页，自动查找已停止。');
-        if (now - waiting.time < 300) return later();
+        if (
+          waiting.first === p.table.querySelector('tbody tr') &&
+          waiting.text === p.table.tBodies[0]?.textContent &&
+          now - waiting.time < 220
+        )
+          return later();
         waiting = null;
       }
       if (aim > p.total || p.page === aim) aim = 0;
-      const rows = search([context]);
-      const exact = hint?.key ? rows.findIndex((r) => identity(r) === hint.key) : -1;
+      catalog(p);
+      const rows = building ? [] : search([context]);
+      let exact = hint?.key ? rows.findIndex((r) => identity(r) === hint.key) : -1;
+      if (exact >= 0 && hint?.page === p.page && Number.isInteger(hint.slot)) {
+        const same = rows.findIndex((r) => r.sectionRowIndex === hint.slot && identity(r) === hint.key);
+        if (same >= 0) exact = same;
+      }
       const skip = skipCurrent && p.page === startPage;
-      if (!skip && rows.length && (!hint?.key || exact >= 0 || !auto)) {
+      if (
+        !skip &&
+        rows.length &&
+        (!hint?.key || exact >= 0 || !auto) &&
+        !(hint?.direct && aim && !seen.has(aim))
+      ) {
         found(rows, Math.max(0, exact));
         if (hint?.key && exact < 0) status('仅找到其他匹配，请核对原教学班。');
         return;
@@ -457,6 +869,20 @@
       $('progress').hidden = false;
       $('progress').max = p.total;
       $('progress').value = Math.min(seen.size, p.total);
+      if (building) {
+        const missing = Array.from({ length: p.total }, (_, i) => ((p.page + i) % p.total) + 1).find(
+          (pg) => !directory.pages.has(pg)
+        );
+        if (!missing) {
+          if (p.page === startPage) return finish('已载入 ' + p.n + ' 个教学班。点击任意一行直达。');
+          aim = startPage;
+        } else aim = missing;
+      } else if (!aim && auto && !hint?.key && directory) {
+        const terms = words();
+        const match = entries().find((e) => !seen.has(e.page) && terms.every((k) => e.key.includes(k)));
+        if (match) aim = match.page;
+        else if (directory.full && !deferred) return finish('目录中没有其他匹配的课程。');
+      }
       if (!aim) {
         for (let offset = 1; offset <= p.total; offset++) {
           const next = ((p.page + offset - 1) % p.total) + 1;
@@ -474,14 +900,19 @@
       }
       if (count >= limit) return finish('已达到单次翻页上限，请缩小筛选范围。');
       status('正在查找 · 第 ' + p.page + ' / ' + p.total + ' 页，前往第 ' + aim + ' 页');
-      if (count && now - lastMove < 850) return later(850 - (now - lastMove));
+      // Keep one navigation in flight. No artificial wait for a local table.
+      const interval = directory?.full ? 0 : 330;
+      if (count && now - lastMove < interval) return later(interval - (now - lastMove));
       const link = pageLink(p, aim);
-      if (!link) return finish('当前分页控件不可用，已停止。请手动翻页。');
-      waiting = { from: p.page, to: link.target, time: now };
+      const first = p.table.querySelector('tbody tr');
+      const text = p.table.tBodies[0]?.textContent;
+      const direct = adapter(p.table, 'jump', aim) === true;
+      if (!direct && !link) return finish('无法直达，请手动翻页。');
+      waiting = { from: p.page, to: direct ? aim : link.target, time: now, first, text };
       lastMove = now;
       count++;
-      link.a.click();
-      later();
+      if (!direct) link.a.click();
+      later(direct ? 10 : 45);
     }
     scan();
   }
@@ -492,7 +923,21 @@
     locate(null, null, null, skipCurrent);
   }
   function lock(on) {
-    for (const key of ['q', 'auto', 'at', 'scope', 'find', 'next', 'more']) $(key).disabled = on;
+    for (const key of [
+      'q',
+      'auto',
+      'at',
+      'scope',
+      'find',
+      'next',
+      'more',
+      'method',
+      'index',
+      'half',
+      'clear',
+    ])
+      $(key).disabled = on;
+    $('courses').inert = on && !building;
     $('go').hidden = on;
     $('cancel').hidden = !on;
   }
@@ -518,7 +963,7 @@
       countdown = setTimeout(tick, Math.min(1000, left));
       return;
     }
-    const { frame, doc, url, outer, hint } = plan;
+    const { frame, doc, url, outer, hint, method, entry, category } = plan;
     cancel();
     open(true);
     try {
@@ -529,6 +974,13 @@
         (frame && !frames().some((s) => s.doc === doc && s.frame === frame))
       ) {
         status('页面已变化或计时延迟超过 30 秒，已停止，请手动刷新。');
+        return;
+      }
+      if (isPortal()) {
+        const data = { expires: Date.now() + 120000, q: $('q').value, at: $('at').value, hint, category };
+        status('正在重新加载选课入口…');
+        if (method === 'enter' || method === 'round') travel('rounds', data, entry);
+        else travel('home', data, location.href);
         return;
       }
       if (frame) {
@@ -558,19 +1010,22 @@
     if (pendingScan || plan) return;
     if (!$('at').value) return status('请选择未来的北京时间。');
     const time = Date.parse($('at').value + '+08:00');
-    if (!words().length) return status('请先输入课程名或代码。');
+    if (!words().length && !isPortal()) return status('请先输入课程名或代码。');
     if (!Number.isFinite(time) || time <= Date.now()) return status('请选择未来的北京时间。');
     const chosen = scopes[Number($('scope').value)];
     if (!chosen || !frames().some((s) => s.doc === chosen.doc && s.frame === chosen.frame))
       return status('列表已变化，请重新试定位。');
     const { doc, frame } = chosen;
-    if (isNotice(doc) || frames().some((f) => f.frame?.name === 'mainFrame' && isNotice(f.doc)))
+    if (
+      !isPortal() &&
+      (isNotice(doc) || frames().some((f) => f.frame?.name === 'mainFrame' && isNotice(f.doc)))
+    )
       return status('请先从选课说明切换至课程列表，再启动定时。');
     if (doc.querySelector('input[type=password]')) return status('请登录后进入课程列表再启动。');
-    if (!frame && frames().some((f) => f.frame?.name === 'mainFrame')) {
+    if (!isPortal() && !frame && frames().some((f) => f.frame?.name === 'mainFrame')) {
       return status('请选择「选课列表（推荐）」，整页刷新会丢失课程类别。');
     }
-    if (!frame) {
+    if (!frame || isPortal()) {
       try {
         sessionStorage.setItem(id, '');
         sessionStorage.removeItem(id);
@@ -582,12 +1037,42 @@
     const row = hits[current];
     const valid =
       row?.isConnected && row.ownerDocument === doc && visible(row) && search([chosen]).includes(row);
-    const hint = { page: valid ? pagination(doc)?.page || 0 : 0, key: valid ? identity(row) : '' };
-    plan = { time, doc, frame, url: doc.location.href, outer: location.href, hint };
+    const cached =
+      directory?.doc === doc && words().length
+        ? entries().filter((e) => words().every((k) => e.key.includes(k)))
+        : [];
+    const unique = cached.length === 1 && directory.pages.size === directory.total ? cached[0] : null;
+    const hint = {
+      page: valid ? pagination(doc)?.page || 0 : unique?.page || 0,
+      key: valid ? identity(row) : unique?.key || '',
+      slot: valid ? row.sectionRowIndex : unique?.i,
+    };
+    const method = $('method').value,
+      entry = roundsURL(),
+      category = categoryOf(doc);
+    if (isPortal() && method === 'enter' && !entry)
+      return status('无法确认轮次页。请选择整页刷新，或从轮次页重新进入。');
+    plan = {
+      time,
+      doc,
+      frame,
+      url: doc.location.href,
+      outer: location.href,
+      hint,
+      method,
+      entry,
+      category,
+    };
     lock(true);
     status(
       beijing(time).replace('T', ' ') +
-        (frame ? ' 刷新内页' : ' 刷新整页') +
+        (isPortal()
+          ? method === 'full'
+            ? ' 刷新整页'
+            : ' 重新进入有效轮次'
+          : frame
+            ? ' 刷新内页'
+            : ' 刷新整页') +
         (hint.page && $('auto').checked ? '，优先核对第 ' + hint.page + ' 页。' : '。')
     );
     tick();
@@ -606,6 +1091,9 @@
   $('q').oninput = () => {
     stopSearch();
     clean();
+    highlighted = '';
+    renderDirectory();
+    $('courses').scrollTop = 0;
     status('用空格或逗号分隔条件，同一行需全部符合。');
   };
   $('q').onkeydown = (e) => {
@@ -626,6 +1114,12 @@
   $('next').onclick = () => {
     if (hits.some((row) => !row.isConnected || !visible(row))) preview();
     else if (hits.length) show(hits, current + 1);
+  };
+  $('half').onclick = () => {
+    const now = Date.now(),
+      half = Math.floor(now / 3600000) * 3600000 + 1800000;
+    $('at').value = beijing(half > now ? half : half + 3600000);
+    status('已设为 ' + $('at').value.replace('T', ' ') + '，请点击启动定时。');
   };
   $('go').onclick = arm;
   $('timer').ontoggle = () => {
@@ -657,9 +1151,19 @@
   const today = now.slice(0, 10) + 'T12:30:00';
   $('at').value = suggested || (now < today ? today : beijing(Date.parse(today + '+08:00') + 86400000));
   scopeOptions();
-  if (vpn && location.pathname.includes('/xsxk/xsxk_index')) {
+  prepareModes();
+  if (resumeNavigation()) return;
+  if (isPortal()) {
     open(true);
-    status('已识别 WebVPN 入口。请打开课程类别，输入关键词后点「查找课程」。');
+    status(
+      atRounds()
+        ? '可定时刷新轮次页并进入唯一有效轮次。'
+        : roundsURL()
+          ? '已识别轮次入口。先定位课程，再启动定时。'
+          : '未确认轮次页来源，定时将刷新整个选课页。'
+    );
+    if (atRounds()) $('timer').open = true;
+    refreshDirectory();
   }
   let saved;
   try {

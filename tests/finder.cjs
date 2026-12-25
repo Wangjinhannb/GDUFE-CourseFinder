@@ -6,7 +6,8 @@ const fromRoot = (file) => require('node:path').join(__dirname, '..', file);
 const src = fs
   .readFileSync(fromRoot('CourseFinder.user.js'), 'utf8')
   .replace('frame.contentWindow.location.reload();', 'window.refreshes.push(frame);')
-  .replace('location.reload();', "window.refreshes.push('top');");
+  .replaceAll('location.assign(url);', 'window.refreshes.push(url);')
+  .replaceAll('location.reload();', "window.refreshes.push('top');");
 const rows =
   '<table><thead><tr><th>数据结构</th></tr></thead><tbody>' +
   ['张老师', '王老师', '王老师']
@@ -217,14 +218,17 @@ assert(!re.test('https://sec.gdufe.edu.cn/webvpn/abc/other/'));
   $('q').value = '数据结构';
   $('find').click();
   assert.match($('msg').textContent, /说明/);
+  $('q').value = '';
   $('go').click();
-  assert.equal($('cancel').hidden, true);
+  assert.equal($('cancel').hidden, false);
+  $('cancel').click();
   $('toggle').click();
   host.remove();
   let response;
   listener({ type: 'show-finder' }, { id: 'ext' }, (result) => (response = result));
   assert(response.shown && response.vpn && host.isConnected && !root.querySelector('main').hidden);
   load(main, 'list', rows);
+  $('q').value = '数据结构';
   $('find').click();
   assert.equal($('scope').value, '1');
   assert.equal($('scope').options.length, 2);
@@ -232,10 +236,8 @@ assert(!re.test('https://sec.gdufe.edu.cn/webvpn/abc/other/'));
   assert.equal(main.contentWindow.scrolled, 'r0');
   $('go').click();
   clock.tick(2000);
-  assert.equal(w.refreshes[0], main);
-  load(main, 'list', rows);
-  clock.tick(300);
-  assert.equal(main.contentWindow.scrolled, 'r0');
+  assert.equal(w.refreshes[0], 'top');
+  assert.equal(JSON.parse(w.sessionStorage.getItem('gdufe-finder-return-13')).stage, 'home');
   assert.equal(w.refreshes.length, 1);
   clock.uninstall();
   w.close();
@@ -409,4 +411,196 @@ function runPaged(config = {}, q = '示例课程，陈老师') {
   assert.equal(t.committed(), 0);
   z.close();
   console.log('PASS timed frame reload 7 -> 1 -> 7, no course clicks');
+}
+const adapterSource = fs.readFileSync(fromRoot('table.js'), 'utf8');
+function mockAdapter(win, fixture, server, localRows = []) {
+  const table = win.document.getElementById('dataView');
+  const jumps = [];
+  const cfg = {
+    nTable: table,
+    oFeatures: { bServerSide: server },
+    _iDisplayLength: 15,
+    fnRecordsDisplay: () => 218,
+    aiDisplay: localRows.map((_, i) => i),
+    aoData: localRows.map((nTr) => ({ nTr })),
+  };
+  const jq = () => ({
+    dataTable: () => ({
+      fnPageChange(n) {
+        jumps.push(n + 1);
+        fixture.draw(n + 1);
+      },
+    }),
+  });
+  jq.fn = { dataTableSettings: [cfg], dataTable() {} };
+  win.jQuery = jq;
+  win.eval(adapterSource);
+  return jumps;
+}
+{
+  const z = page('');
+  const t = tableFixture(z.w, { targets: { 7: ['双周'] } });
+  const jumps = mockAdapter(z.w, t, true);
+  z.$('index').click();
+  z.clock.tick(5300);
+  assert.equal(z.$('courses').querySelectorAll('.course').length, 218);
+  assert.equal(jumps.length, 15);
+  assert.equal(jumps.at(-1), 1);
+  z.$('q').value = '示例课程，双周';
+  z.$('q').dispatchEvent(new z.w.Event('input'));
+  assert.equal(z.$('courses').querySelectorAll('.course').length, 1);
+  z.$('courses').querySelector('.course').click();
+  z.clock.tick(60);
+  assert.equal(jumps.length, 16);
+  assert.equal(jumps.at(-1), 7);
+  assert.equal(z.w.scrolled, 'item7-0');
+  assert.equal(t.committed(), 0);
+  console.log(
+    'PASS server-side catalog: 218 classes, 15 serialized jumps including return; one targeted jump'
+  );
+  z.close();
+}
+{
+  const z = page('');
+  const t = tableFixture(z.w, { targets: { 7: ['双周'] } });
+  const all = [];
+  for (let pg = 1; pg <= 15; pg++) {
+    t.draw(pg);
+    all.push(...z.d.querySelectorAll('tbody tr'));
+  }
+  t.draw(1);
+  const jumps = mockAdapter(z.w, t, false, all);
+  z.clock.tick(700);
+  assert.equal(z.$('courses').querySelectorAll('.course').length, 218);
+  assert.deepEqual(jumps, []);
+  z.$('q').value = '示例课程';
+  z.$('find').click();
+  z.clock.tick(50);
+  assert.deepEqual(jumps, [7]);
+  assert.equal(z.w.scrolled, 'item7-0');
+  assert.equal(t.committed(), 0);
+  console.log('PASS client-side catalog: 218 classes, no navigation on load and one on click');
+  z.close();
+}
+{
+  const z = page('');
+  const t = tableFixture(z.w, { targets: { 7: ['双周'] } });
+  z.$('index').click();
+  z.clock.tick(6500);
+  assert.equal(z.$('courses').querySelectorAll('.course').length, 218);
+  assert.equal(t.moves.at(-1), 1);
+  z.$('courses').querySelector('[data-page="7"]').click();
+  z.clock.tick(1100);
+  assert.equal(z.w.scrolled, 'item7-0');
+  assert.equal(t.committed(), 0);
+  console.log('PASS no-adapter catalog and page button fallback');
+  z.close();
+}
+const routeKey = 'gdufe-finder-return-13';
+const roundUrl = base + 'xklc_list?demo=1';
+function portal13(url, html, { record, from, offset = 0, init } = {}) {
+  const dom = new JSDOM('<!DOCTYPE html><body>' + html + '</body>', {
+    url,
+    referrer: from,
+    runScripts: 'outside-only',
+  });
+  const w = dom.window,
+    d = w.document;
+  mock(w);
+  w.refreshes = [];
+  const clock = withGlobal(w).install({
+    now: now + offset,
+    toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+  });
+  if (record) w.sessionStorage.setItem(routeKey, record);
+  if (init) init(w);
+  w.eval(src);
+  const r = d.getElementById(key).shadowRoot;
+  return {
+    w,
+    d,
+    clock,
+    $: (x) => r.getElementById(x),
+    take: () => w.sessionStorage.getItem(routeKey),
+    close: () => {
+      clock.uninstall();
+      w.close();
+    },
+  };
+}
+const bodyHome =
+  '<a target="mainFrame" href="' + base + 'comeInBxxk">基础课</a><iframe name="mainFrame"></iframe>';
+function setMain(win, at) {
+  const f = win.document.querySelector('iframe');
+  f.src = base + 'comeInBxxk';
+  mock(f.contentWindow);
+  f.contentDocument.write('<html><body></body></html>');
+  f.contentDocument.close();
+  const fix = tableFixture(f.contentWindow, { at, targets: { 7: ['双周'] } });
+  const jumps = mockAdapter(f.contentWindow, fix, true);
+  return { fix, f, jumps };
+}
+{
+  const old =
+    '<tr><td>学期</td><td>上午</td><td>2026-12-25 08:30</td><td>2026-12-25 12:00</td><td><a href="' +
+    base +
+    'xsxk_index?expired">进入选课</a></td></tr>';
+  const fresh =
+    '<tr><td>学期</td><td>下午</td><td>2026-12-25 12:30</td><td>2026-12-26 08:00</td><td><a href="' +
+    base +
+    'xsxk_index?current">进入选课</a></td></tr>';
+  const schedule = (s) => '<table id="tbKxkc">' + s + '</table>';
+  const z = portal13(vpnURL, bodyHome, { from: roundUrl, init: (w) => setMain(w, 7) });
+  z.$('q').value = '示例课程 陈老师 双周';
+  z.$('find').click();
+  z.$('half').click();
+  assert.equal(z.$('method').value, 'enter');
+  z.$('go').click();
+  z.clock.tick(1999);
+  assert.equal(z.w.refreshes.length, 0);
+  z.clock.tick(1);
+  assert.deepEqual(z.w.refreshes, [roundUrl]);
+  const record = z.take();
+  assert.equal(JSON.parse(record).hint.page, 7);
+  z.close();
+  for (const invalid of [
+    old,
+    fresh + fresh,
+    fresh.replace(base, 'https://example.org/'),
+    fresh.replace('进入选课', '选课'),
+  ]) {
+    const v = portal13(roundUrl, schedule(invalid), { record, offset: 2100 });
+    assert.deepEqual(v.w.refreshes, []);
+    assert.equal(v.take(), null);
+    v.close();
+  }
+  const v = portal13(roundUrl, schedule(old + fresh), { record, offset: 2200 });
+  assert.deepEqual(v.w.refreshes, [base + 'xsxk_index?current']);
+  const back = v.take();
+  v.close();
+  let used = 0,
+    fixture;
+  const p = portal13(base + 'xsxk_index?current', bodyHome, {
+    record: back,
+    offset: 2600,
+    init: (w) => {
+      w.document.querySelector('a').onclick = (e) => {
+        e.preventDefault();
+        used++;
+        w.setTimeout(() => {
+          fixture = setMain(w, 1);
+        }, 60);
+      };
+    },
+  });
+  p.clock.tick(600);
+  assert.equal(used, 1);
+  assert.deepEqual(fixture.jumps, [7]);
+  assert.equal(fixture.f.contentWindow.scrolled, 'item7-0');
+  assert.equal(fixture.fix.committed(), 0);
+  assert.equal(p.take(), null);
+  p.close();
+  console.log(
+    'PASS 12:29:58 to 12:30, closed/ambiguous/untrusted links rejected, fresh round -> category -> page 7, no selection'
+  );
 }

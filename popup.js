@@ -5,7 +5,8 @@ async function reveal() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     const state = await chrome.tabs.sendMessage(tab.id, { type: 'show-finder' }, { frameId: 0 });
     info.textContent = state?.shown
-      ? (state.vpn ? 'WebVPN' : '教务系统') + ' · 面板已展开。选择课程类别后，输入关键词并点「查找课程」。'
+      ? (state.vpn ? 'WebVPN' : '教务系统') +
+        ' · 面板已展开。在课程列表点「载入全部」，或在轮次页设置定时进入。'
       : '面板被页面隐藏，请按 F5 刷新选课列表后重试。';
   } catch {
     info.textContent =
