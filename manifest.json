@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "广财选课定位助手（非官方）",
+  "description": "按北京时间刷新一次，在当前课程列表中高亮关键词匹配的行。选课由你手动完成。",
+  "version": "1.1.0",
+  "content_scripts": [
+    {
+      "matches": [
+        "*://jwxt.gdufe.edu.cn/jsxsd*",
+        "*://jwxt.gdufe.edu.cn/",
+        "https://sec.gdufe.edu.cn/webvpn/*/jsxsd/*"
+      ],
+      "js": [
+        "CourseFinder.user.js"
+      ],
+      "run_at": "document_end",
+      "all_frames": false
+    }
+  ],
+  "action": {
+    "default_title": "广财选课定位 · 打开面板",
+    "default_popup": "popup.html"
+  }
+}
