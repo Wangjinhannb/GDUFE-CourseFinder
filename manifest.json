@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "广财选课定位助手（非官方）",
-  "description": "按北京时间刷新一次，在当前课程列表中高亮关键词匹配的行。选课由你手动完成。",
-  "version": "1.1.0",
+  "description": "在广财教务系统和 WebVPN 里自动翻页查找课程，定时刷新后重新定位教学班，手动选课。",
+  "version": "1.2.0",
   "content_scripts": [
     {
       "matches": [

@@ -1,0 +1,6 @@
+{
+  "name": "gdufe-coursefinder-tests",
+  "private": true,
+  "scripts": { "test": "node finder.cjs" },
+  "devDependencies": { "@sinonjs/fake-timers": "13.0.5", "jsdom": "26.1.0" }
+}
